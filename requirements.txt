@@ -12,3 +12,5 @@ onnx
 onnxruntime-gpu
 tensorrt-cu12
 tensorrt-cu12-libs
+spandrel
+safetensors

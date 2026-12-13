@@ -27,6 +27,8 @@ def main() -> None:
     ap.add_argument("--topmost", action="store_true", help="start always-on-top (T toggles)")
     ap.add_argument("--no-hud", action="store_true", help="start with the HUD hidden (H / F1 toggles)")
     ap.add_argument("--no-vsync", action="store_true", help="disable vsync (lower latency, may tear)")
+    ap.add_argument("--backend", choices=("shader", "ai"), default="shader", help="shader = bicubic+CAS; ai = SPAN x2 on TensorRT")
+    ap.add_argument("--ai-size", default="1280x720", help="engine input size WxH (see scripts/setup_models.py)")
     ap.add_argument("--bench", type=float, default=0, help="run N seconds, print average FPS / ms, exit")
     ap.add_argument("--sharpness", type=float, default=0.6, help="CAS strength 0..1")
     args = ap.parse_args()
@@ -70,6 +72,29 @@ def main() -> None:
     r.sharpness = args.sharpness
     r.crop = crop
 
+    ai = None
+    backend = "shader"
+
+    def set_backend(name: str) -> None:
+        nonlocal ai, backend
+        if name == "ai":
+            if ai is None:
+                try:
+                    from upscale.ai import AIUpscaler
+                    w_, h_ = (int(v) for v in args.ai_size.lower().split("x"))
+                    ai = AIUpscaler((w_, h_))
+                except Exception as e:  # missing engine etc. -> stay on the shader path
+                    print(f"AI backend unavailable: {e}")
+                    return
+            backend = "ai"
+        else:
+            backend = "shader"
+            r.crop = user_crop
+
+    user_crop = crop
+    if args.backend == "ai":
+        set_backend("ai")
+
     seq = -1
     frames, stat_t, fps, proc_ms = 0, time.perf_counter(), 0.0, 0.0
     backend_name = "bicubic+CAS"
@@ -85,17 +110,29 @@ def main() -> None:
                     r.sharpness = max(0.0, r.sharpness - 0.1)
                 elif req == "sharp+":
                     r.sharpness = min(1.0, r.sharpness + 0.1)
+                elif req == "backend":
+                    set_backend("shader" if backend == "ai" else "ai")
                 elif req == "recrop":
                     snap: dict = {}
                     cap.consume(-1, lambda b: snap.setdefault("f", b.copy()))
                     if "f" in snap:
-                        r.crop = resolve_crop(mode, margins, snap["f"], args.chrome_top, not args.no_16x9)
-                        win.set_aspect((r.crop[2] - r.crop[0]) / (r.crop[3] - r.crop[1]))
+                        user_crop = resolve_crop(mode, margins, snap["f"], args.chrome_top, not args.no_16x9)
+                        win.set_aspect((user_crop[2] - user_crop[0]) / (user_crop[3] - user_crop[1]))
+                        if backend == "shader":
+                            r.crop = user_crop
 
             t_a = time.perf_counter()
 
-            new_seq = cap.consume(seq, r.upload_frame)
-            got_new = new_seq != seq
+            if backend == "ai":
+                new_seq = cap.consume(seq, ai.stage)
+                got_new = new_seq != seq
+                if got_new:
+                    out = ai.run(user_crop)
+                    r.upload_frame(out)
+                    r.crop = (0, 0, out.shape[1], out.shape[0])
+            else:
+                new_seq = cap.consume(seq, r.upload_frame)
+                got_new = new_seq != seq
             seq = new_seq
 
             fb = win.fb_size
@@ -114,13 +151,14 @@ def main() -> None:
                 fps = frames / (now - stat_t)
                 frames, stat_t = 0, now
                 src = r.source_size or (0, 0)
-                c = r.crop
+                c = user_crop
+                name = f"AI {args.ai_size} x2 + CAS" if backend == "ai" else backend_name
                 r.set_hud([
                     f"in  {c[2]-c[0]}x{c[3]-c[1]}  (window {src[0]}x{src[1]})",
-                    f"out {fb[0]}x{fb[1]}   {backend_name if r.cas_on else 'bicubic'}  sharp {r.sharpness:.1f}",
+                    f"out {fb[0]}x{fb[1]}   {name if r.cas_on else name.split(' +')[0]}  sharp {r.sharpness:.1f}",
                     f"{fps:5.1f} FPS   {proc_ms:.2f} ms/frame",
                     vram_text(),
-                    "H hud  C cas  [ ] sharp  T top  F full  R recrop  Q quit",
+                    "H hud  U ai/shader  C cas  [ ] sharp  T top  F full  R recrop  Q quit",
                 ])
             win.swap()
             if args.bench and now - bench_start >= args.bench:
