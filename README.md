@@ -22,13 +22,16 @@ Crop: `--crop auto` (default; trims flat bars, then fits 16:9), `--chrome-top PX
 - `scripts/setup_models.py` download, export FP16 ONNX, build and benchmark engines
 - `models/` weights and engines (git-ignored)
 
-## Measured on RTX 5070 (SPAN x2, engine only)
-| input -> output | TensorRT FP16 | PyTorch FP16 eager |
-|---|---|---|
-| 960x540 -> 1920x1080 | 13.4 ms (75 FPS) | n/a |
-| 1280x720 -> 2560x1440 | 21.5 ms (47 FPS) | 45.5 ms |
-| 1920x1080 -> 3840x2160 | 53.2 ms (19 FPS) | 99.2 ms |
+## Models (all x2, FP16 TensorRT, engine-only on RTX 5070)
+| model | 540p->1080p | 720p->1440p | 1080p->4K | notes |
+|---|---|---|---|---|
+| `span` (Phips/2xHFA2kSPAN, CC BY 4.0) | 13.4 ms | 21.5 ms (47 FPS) | 53.2 ms (19 FPS) | best quality, 48 ch |
+| `pulse` (Phips/PULSE, MIT) | - | 17.0 ms (59 FPS) | 37.3 ms (27 FPS) | 354k params |
+| `pulse_fast` (Phips/PULSE, MIT) | - | 5.5 ms (182 FPS) | 13.5 ms (74 FPS) | 162k params, light clean-up only |
 
-So SPAN x2 reaches 60 FPS only from about 540p input. Higher targets need a lighter model (SPAN-F, compact).
-Frames reach the GL window through a CPU readback (about 2 ms at 1080p); CUDA-GL interop is future work.
-The ONNX Runtime GPU wheel needs CUDA 13 while torch here is cu128, hence the direct TensorRT API.
+Build engines with `python scripts/setup_models.py --model pulse_fast --sizes 1280x720 1920x1080`, run with
+`--backend ai --ai-model pulse_fast --ai-size 1280x720`. PULSE is a small clean-up upscaler, so expect less
+restoration than SPAN; judge the picture yourself.
+
+Frames go CUDA -> GL texture through CUDA-GL interop (no CPU readback). The HUD texture refreshes every 250 ms.
+ONNX Runtime GPU is not used: its wheel needs CUDA 13 while torch here is cu128, so TensorRT is called directly.

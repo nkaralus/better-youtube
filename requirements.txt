@@ -9,8 +9,8 @@ opencv-python
 pywin32
 requests
 onnx
-onnxruntime-gpu
 tensorrt-cu12
 tensorrt-cu12-libs
 spandrel
 safetensors
+cuda-python>=12,<13

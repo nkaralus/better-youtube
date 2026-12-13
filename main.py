@@ -28,6 +28,7 @@ def main() -> None:
     ap.add_argument("--no-hud", action="store_true", help="start with the HUD hidden (H / F1 toggles)")
     ap.add_argument("--no-vsync", action="store_true", help="disable vsync (lower latency, may tear)")
     ap.add_argument("--backend", choices=("shader", "ai"), default="shader", help="shader = bicubic+CAS; ai = SPAN x2 on TensorRT")
+    ap.add_argument("--ai-model", choices=("span", "pulse", "pulse_fast"), default="span", help="x2 model; pulse/pulse_fast are lighter")
     ap.add_argument("--ai-size", default="1280x720", help="engine input size WxH (see scripts/setup_models.py)")
     ap.add_argument("--bench", type=float, default=0, help="run N seconds, print average FPS / ms, exit")
     ap.add_argument("--sharpness", type=float, default=0.6, help="CAS strength 0..1")
@@ -82,7 +83,7 @@ def main() -> None:
                 try:
                     from upscale.ai import AIUpscaler
                     w_, h_ = (int(v) for v in args.ai_size.lower().split("x"))
-                    ai = AIUpscaler((w_, h_))
+                    ai = AIUpscaler((w_, h_), args.ai_model)
                 except Exception as e:  # missing engine etc. -> stay on the shader path
                     print(f"AI backend unavailable: {e}")
                     return
@@ -99,6 +100,7 @@ def main() -> None:
     frames, stat_t, fps, proc_ms = 0, time.perf_counter(), 0.0, 0.0
     backend_name = "bicubic+CAS"
     bench_start, bench_frames, bench_ms = time.perf_counter(), 0, 0.0
+    warmed = False
     try:
         while not win.should_close and not cap.closed:
             win.poll()
@@ -128,7 +130,7 @@ def main() -> None:
                 got_new = new_seq != seq
                 if got_new:
                     out = ai.run(user_crop)
-                    r.upload_frame(out)
+                    r.upload_gpu(out)
                     r.crop = (0, 0, out.shape[1], out.shape[0])
             else:
                 new_seq = cap.consume(seq, r.upload_frame)
@@ -137,8 +139,6 @@ def main() -> None:
 
             fb = win.fb_size
             r.draw(fb, win.show_hud)
-            if win.show_hud:
-                win.ctx.finish()
             t_b = time.perf_counter()
             if got_new:
                 bench_frames += 1
@@ -147,12 +147,12 @@ def main() -> None:
                 proc_ms = proc_ms * 0.9 + (t_b - t_a) * 1000 * 0.1
 
             now = time.perf_counter()
-            if now - stat_t >= 0.5:
+            if now - stat_t >= 0.25:
                 fps = frames / (now - stat_t)
                 frames, stat_t = 0, now
                 src = r.source_size or (0, 0)
                 c = user_crop
-                name = f"AI {args.ai_size} x2 + CAS" if backend == "ai" else backend_name
+                name = f"AI {args.ai_model} {args.ai_size} + CAS" if backend == "ai" else backend_name
                 r.set_hud([
                     f"in  {c[2]-c[0]}x{c[3]-c[1]}  (window {src[0]}x{src[1]})",
                     f"out {fb[0]}x{fb[1]}   {name if r.cas_on else name.split(' +')[0]}  sharp {r.sharpness:.1f}",
@@ -161,7 +161,9 @@ def main() -> None:
                     "H hud  U ai/shader  C cas  [ ] sharp  T top  F full  R recrop  Q quit",
                 ])
             win.swap()
-            if args.bench and now - bench_start >= args.bench:
+            if args.bench and not warmed and now - bench_start >= 1.5:   # drop engine / cudnn warmup
+                warmed, bench_start, bench_frames, bench_ms = True, now, 0, 0.0
+            if args.bench and warmed and now - bench_start >= args.bench:
                 el = now - bench_start
                 print(f"BENCH {bench_frames / el:.1f} captured fps, {bench_ms / max(1, bench_frames):.2f} ms/frame (upload+draw), out {fb[0]}x{fb[1]}")
                 break

@@ -14,6 +14,7 @@ class Renderer:
         self.sharpness = 0.6
         self.cas_on = True
         self._src: moderngl.Texture | None = None
+        self._writer = None
         self._mid: moderngl.Texture | None = None
         self._mid_fbo: moderngl.Framebuffer | None = None
         self._hud_tex: moderngl.Texture | None = None
@@ -31,12 +32,31 @@ class Renderer:
     def upload_frame(self, bgra: np.ndarray) -> None:
         h, w = bgra.shape[:2]
         if self._src is None or self._src.size != (w, h):
+            if self._writer is not None:
+                self._writer.close()
+                self._writer = None
             if self._src is not None:
                 self._src.release()
             self._src = self.ctx.texture((w, h), 4)
             self._src.swizzle = "BGRA"
             self._src.filter = (moderngl.NEAREST, moderngl.NEAREST)
         self._src.write(bgra)
+
+    def upload_gpu(self, frame) -> None:
+        """frame: CUDA uint8 (h, w, 4) BGRA tensor; copied GPU-to-GPU into the source texture."""
+        from .cuda_gl import GLTextureWriter
+
+        h, w = frame.shape[:2]
+        if self._src is None or self._src.size != (w, h) or self._writer is None:
+            if self._writer is not None:
+                self._writer.close()
+            if self._src is not None:
+                self._src.release()
+            self._src = self.ctx.texture((w, h), 4)
+            self._src.swizzle = "BGRA"
+            self._src.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            self._writer = GLTextureWriter(self._src.glo, w, h)
+        self._writer.write(frame)
 
     @property
     def source_size(self) -> tuple[int, int] | None:
