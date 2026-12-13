@@ -13,8 +13,9 @@ class Renderer:
         self.ctx = ctx
         self.sharpness = 0.6
         self.cas_on = True
-        self._src: moderngl.Texture | None = None
-        self._writer = None
+        self._slots: dict = {}
+        self.active = -1
+        self.detail = 0.0
         self._mid: moderngl.Texture | None = None
         self._mid_fbo: moderngl.Framebuffer | None = None
         self._hud_tex: moderngl.Texture | None = None
@@ -28,35 +29,39 @@ class Renderer:
         self.vao = {n: ctx.vertex_array(p, []) for n, p in
                     (("bicubic", self.p_bicubic), ("cas", self.p_cas), ("blit", self.p_blit), ("hud", self.p_hud))}
 
-    # -- uploads -----------------------------------------------------------
-    def upload_frame(self, bgra: np.ndarray) -> None:
-        h, w = bgra.shape[:2]
-        if self._src is None or self._src.size != (w, h):
-            if self._writer is not None:
-                self._writer.close()
-                self._writer = None
-            if self._src is not None:
-                self._src.release()
-            self._src = self.ctx.texture((w, h), 4)
-            self._src.swizzle = "BGRA"
-            self._src.filter = (moderngl.NEAREST, moderngl.NEAREST)
-        self._src.write(bgra)
-
-    def upload_gpu(self, frame) -> None:
-        """frame: CUDA uint8 (h, w, 4) BGRA tensor; copied GPU-to-GPU into the source texture."""
+    # -- uploads (each slot owns a texture; slot -1 is the CPU-upload path) --------------
+    def _slot(self, slot: int, w: int, h: int, gpu: bool):
         from .cuda_gl import GLTextureWriter
 
+        tex, writer = self._slots.get(slot, (None, None))
+        if tex is None or tex.size != (w, h) or (gpu and writer is None):
+            if writer is not None:
+                writer.close()
+            if tex is not None:
+                tex.release()
+            tex = self.ctx.texture((w, h), 4)
+            tex.swizzle = "BGRA"
+            tex.filter = (moderngl.NEAREST, moderngl.NEAREST)
+            writer = GLTextureWriter(tex.glo, w, h) if gpu else None
+            self._slots[slot] = (tex, writer)
+        return tex, writer
+
+    def upload_frame(self, bgra: np.ndarray) -> None:
+        h, w = bgra.shape[:2]
+        tex, _ = self._slot(-1, w, h, False)
+        tex.write(bgra)
+        self.active = -1
+
+    def upload_gpu(self, frame, slot: int = 0) -> None:
+        """frame: CUDA uint8 (h, w, 4) BGRA tensor; copied GPU-to-GPU (CUDA-GL interop)."""
         h, w = frame.shape[:2]
-        if self._src is None or self._src.size != (w, h) or self._writer is None:
-            if self._writer is not None:
-                self._writer.close()
-            if self._src is not None:
-                self._src.release()
-            self._src = self.ctx.texture((w, h), 4)
-            self._src.swizzle = "BGRA"
-            self._src.filter = (moderngl.NEAREST, moderngl.NEAREST)
-            self._writer = GLTextureWriter(self._src.glo, w, h)
-        self._writer.write(frame)
+        _, writer = self._slot(slot, w, h, True)
+        writer.write(frame)
+        self.active = slot
+
+    @property
+    def _src(self):
+        return self._slots.get(self.active, (None, None))[0]
 
     @property
     def source_size(self) -> tuple[int, int] | None:
@@ -108,6 +113,7 @@ class Renderer:
         if self.cas_on and self.sharpness > 0:
             self.p_cas["src"] = 0
             self.p_cas["sharpness"] = self.sharpness
+            self.p_cas["detail"] = self.detail
             self.vao["cas"].render(moderngl.TRIANGLES, vertices=3)
         else:
             self.p_blit["src"] = 0

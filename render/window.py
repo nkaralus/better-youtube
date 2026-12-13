@@ -26,7 +26,8 @@ class OutputWindow:
             glfw.terminate()
             raise RuntimeError("could not create window")
         glfw.make_context_current(self.win)
-        glfw.swap_interval(1 if vsync else 0)
+        self.swap_interval = 1 if vsync else 0
+        glfw.swap_interval(self.swap_interval)
         self.ctx = moderngl.create_context()
         self.aspect = aspect
         self.topmost = topmost
@@ -35,6 +36,7 @@ class OutputWindow:
         self.requests: set[str] = set()  # one-shot UI requests polled by main
         self._windowed = (100, 100, *size)
         self._drag = None
+        self._last_click = 0.0
         glfw.set_key_callback(self.win, self._on_key)
         glfw.set_mouse_button_callback(self.win, self._on_mouse)
         glfw.set_scroll_callback(self.win, self._on_scroll)
@@ -73,22 +75,39 @@ class OutputWindow:
         if not self.fullscreen:
             glfw.set_window_size(self.win, w, max(1, round(w / aspect)))
 
-    def toggle_fullscreen(self) -> None:
-        if not self.fullscreen:
-            x, y = glfw.get_window_pos(self.win)
-            w, h = glfw.get_window_size(self.win)
-            self._windowed = (x, y, w, h)
-            mon = glfw.get_primary_monitor()
-            mode = glfw.get_video_mode(mon)
-            glfw.set_window_monitor(self.win, mon, 0, 0, mode.size.width, mode.size.height, mode.refresh_rate)
+    def _current_monitor(self):
+        x, y = glfw.get_window_pos(self.win)
+        w, h = glfw.get_window_size(self.win)
+        cx, cy = x + w // 2, y + h // 2
+        for m in glfw.get_monitors():
+            mx, my = glfw.get_monitor_pos(m)
+            vm = glfw.get_video_mode(m)
+            if mx <= cx < mx + vm.size.width and my <= cy < my + vm.size.height:
+                return m
+        return glfw.get_primary_monitor()
+
+    @property
+    def refresh_hz(self) -> int:
+        m = glfw.get_window_monitor(self.win) or self._current_monitor()
+        return glfw.get_video_mode(m).refresh_rate
+
+    def set_fullscreen(self, on: bool) -> None:
+        if on == self.fullscreen:
+            return
+        if on:
+            self._windowed = (*glfw.get_window_pos(self.win), *glfw.get_window_size(self.win))
+            mon = self._current_monitor()
+            vm = glfw.get_video_mode(mon)
+            mx, my = glfw.get_monitor_pos(mon)
+            glfw.set_window_monitor(self.win, mon, mx, my, vm.size.width, vm.size.height, vm.refresh_rate)
         else:
             x, y, w, h = self._windowed
             glfw.set_window_monitor(self.win, None, x, y, w, h, 0)
-        self.fullscreen = not self.fullscreen
-        glfw.swap_interval(1 if self._vsync_on() else 0)
+        self.fullscreen = on
+        glfw.swap_interval(self.swap_interval)
 
-    def _vsync_on(self) -> bool:
-        return True
+    def toggle_fullscreen(self) -> None:
+        self.set_fullscreen(not self.fullscreen)
 
     # -- input ---------------------------------------------------------------
     def _on_key(self, win, key, scancode, action, mods):
@@ -111,7 +130,18 @@ class OutputWindow:
             self.requests.add("sharp+")
         elif key == glfw.KEY_R:
             self.requests.add("recrop")
-        elif key in (glfw.KEY_ESCAPE, glfw.KEY_Q):
+        elif key == glfw.KEY_I:
+            self.requests.add("interp")
+        elif key == glfw.KEY_MINUS:
+            self.requests.add("detail-")
+        elif key == glfw.KEY_EQUAL:
+            self.requests.add("detail+")
+        elif key == glfw.KEY_ESCAPE:
+            if self.fullscreen:
+                self.set_fullscreen(False)
+            else:
+                glfw.set_window_should_close(win, True)
+        elif key == glfw.KEY_Q:
             glfw.set_window_should_close(win, True)
 
     def _on_scroll(self, win, dx, dy):
@@ -122,7 +152,17 @@ class OutputWindow:
         glfw.set_window_size(win, nw, max(1, round(nw / self.aspect)))
 
     def _on_mouse(self, win, button, action, mods):
-        if button != glfw.MOUSE_BUTTON_LEFT or self.fullscreen:
+        if button != glfw.MOUSE_BUTTON_LEFT:
+            return
+        if action == glfw.PRESS:
+            now = glfw.get_time()
+            if now - self._last_click < 0.3:   # double-click
+                self._last_click = 0.0
+                self._drag = None
+                self.toggle_fullscreen()
+                return
+            self._last_click = now
+        if self.fullscreen:
             return
         if action == glfw.PRESS:
             cx, cy = glfw.get_cursor_pos(win)

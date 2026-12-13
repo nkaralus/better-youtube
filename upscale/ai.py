@@ -1,52 +1,51 @@
-"""AI backend: crop -> GPU resize to the engine's fixed size -> SPAN x2 (TensorRT FP16) -> BGRA uint8.
-
-The engine has a fixed input size (built by scripts/setup_models.py). Any captured crop is resized on
-the GPU to that size first, so --ai-size is a quality / speed dial independent of the window.
-"""
+"""Frame prep (crop, exact box downscale) and the x2 TensorRT upscaler. Everything stays on the GPU."""
 from __future__ import annotations
 
-from pathlib import Path
-
-import numpy as np
 import torch
 import torch.nn.functional as F
 
-ROOT = Path(__file__).resolve().parent.parent
-MODELS = ("span", "pulse", "pulse_fast")
+from . import registry
+from .trt_engine import TrtUpscaler
+
+Crop = tuple[int, int, int, int]
 
 
-def engine_file(model: str, w: int, h: int) -> Path:
-    return ROOT / "models" / "trt_cache" / f"{model}_{w}x{h}_fp16.engine"
+def prepare(gpu_bgra: torch.Tensor, crop: Crop, size: tuple[int, int]) -> torch.Tensor:
+    """HxWx4 uint8 BGRA (CUDA) -> 1x3xhxw fp16 RGB in [0,1] at `size` (w, h).
+    Integer ratios use an exact box filter (e.g. a 4K browser frame holding a 1080p video returns to ~native)."""
+    l, t, r, b = crop
+    x = gpu_bgra[t:b, l:r, :3].permute(2, 0, 1).flip(0).unsqueeze(0).float().div_(255)
+    ch, cw = b - t, r - l
+    w, h = size
+    if (cw, ch) != (w, h):
+        if cw % w == 0 and ch % h == 0 and cw // w == ch // h:
+            x = F.avg_pool2d(x, cw // w)
+        else:
+            x = F.interpolate(x, size=(h, w), mode="bilinear", antialias=True, align_corners=False)
+    return x.half()
+
+
+_BUFS: dict = {}
+
+
+def to_bgra(x: torch.Tensor, slot: int = 0) -> torch.Tensor:
+    """1x3xHxW RGB in [0,1] -> HxWx4 uint8 BGRA (CUDA). The buffer is reused per (size, slot): consume it before the next call."""
+    h, w = x.shape[-2:]
+    buf = _BUFS.get((h, w, slot))
+    if buf is None:
+        buf = _BUFS[(h, w, slot)] = torch.full((h, w, 4), 255, dtype=torch.uint8, device=x.device)
+    y = x[0].to(torch.half).mul(255).add_(0.5).clamp_(0, 255)
+    buf[..., :3] = y.flip(0).permute(1, 2, 0)
+    return buf
 
 
 class AIUpscaler:
     scale = 2
 
-    def __init__(self, size: tuple[int, int], model: str = "span"):
-        from .trt_engine import TrtUpscaler
+    def __init__(self, size: tuple[int, int], model: str):
+        self.w, self.h, self.model = size[0], size[1], model
+        self.trt = TrtUpscaler(registry.ensure_engine(model, self.w, self.h), (1, 3, self.h, self.w))
 
-        self.w, self.h = size
-        ep = engine_file(model, *size)
-        if not ep.exists():
-            raise FileNotFoundError(f"{ep.name} missing - run: python scripts/setup_models.py --model {model} --sizes {self.w}x{self.h}")
-        self.trt = TrtUpscaler(ep, (1, 3, self.h, self.w))
-        self._gpu_frame: torch.Tensor | None = None
-
-    def stage(self, bgra: np.ndarray) -> None:
-        """Copy the captured frame to the GPU. Call while the capture buffer is locked."""
-        self._gpu_frame = torch.from_numpy(bgra).cuda()
-
-    def run(self, crop: tuple[int, int, int, int]) -> torch.Tensor:
-        """Returns a CUDA uint8 (2h, 2w, 4) BGRA tensor."""
-        l, t, r, b = crop
-        x = self._gpu_frame[t:b, l:r, :3]                  # HWC, BGR, uint8
-        x = x.permute(2, 0, 1).flip(0).unsqueeze(0)       # 1 x RGB x H x W
-        x = x.float().div_(255)
-        if x.shape[-2:] != (self.h, self.w):
-            x = F.interpolate(x, size=(self.h, self.w), mode="bilinear", antialias=True, align_corners=False)
-        y = self.trt(x.half())                              # 1 x 3 x 2h x 2w, fp16, RGB
-        y = y.float().clamp_(0, 1).mul(255).round_().to(torch.uint8)[0]   # 3 x 2h x 2w
-        h2, w2 = y.shape[1:]
-        out = torch.empty((h2, w2, 4), dtype=torch.uint8, device="cuda")
-        out[..., 0] = y[2]; out[..., 1] = y[1]; out[..., 2] = y[0]; out[..., 3] = 255   # BGRA
-        return out
+    def upscale(self, x: torch.Tensor, slot: int = 0) -> torch.Tensor:
+        """x: 1x3xhxw fp16 -> HxWx4 uint8 BGRA at 2x."""
+        return to_bgra(self.trt(x), slot)

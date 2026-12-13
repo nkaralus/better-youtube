@@ -48,7 +48,8 @@ CAS_FRAG = """
 in vec2 uv;
 out vec4 color;
 uniform sampler2D src;
-uniform float sharpness;   // 0..1; 0 disables the effect
+uniform float sharpness;   // 0..1; 0 disables CAS
+uniform float detail;      // 0..2 extra local-contrast (unsharp) amount
 vec3 px(ivec2 p, ivec2 sz) { return texelFetch(src, clamp(p, ivec2(0), sz - 1), 0).rgb; }
 void main() {
     ivec2 sz = textureSize(src, 0);
@@ -67,6 +68,10 @@ void main() {
     float peak = -1.0 / mix(8.0, 5.0, clamp(sharpness, 0.0, 1.0));
     vec3 w = amp * peak;
     vec3 outc = (((b + d + f + h) * w) + e) / (1.0 + 4.0 * w);
+    if (detail > 0.0) {
+        vec3 blur = (a + c + g + i + 2.0 * (b + d + f + h) + 4.0 * e) / 16.0;
+        outc += detail * (e - blur);
+    }
     color = vec4(clamp(outc, 0.0, 1.0), 1.0);
 }
 """
