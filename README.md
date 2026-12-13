@@ -1,48 +1,63 @@
 # better-youtube
 
-Real-time browser video upscaler for Windows 11, tuned for an RTX 5070 (12 GB). It captures a chosen
-browser window (Windows Graphics Capture) and shows an upscaled picture in a borderless, resizable window.
+Real-time browser video upscaler for Windows 11, tuned for an RTX 5070 (12 GB). It captures a browser window
+(Windows Graphics Capture), upscales it x2 on the GPU (TensorRT FP16) and shows it in a borderless, resizable window
+with a locked 60 FPS present.
 
-## Quick start
-    run.bat                       # window picker, bicubic + CAS shader path
-    run.bat --window YouTube      # pick by title substring
-    python scripts/setup_models.py --sizes 960x540 1280x720   # once: weights -> ONNX -> FP16 TensorRT engines
-    run.bat --window YouTube --backend ai --ai-size 1280x720
+## Quick start (60 FPS)
+    run.bat --window YouTube --backend ai          # picks the largest input size that holds 60 FPS, steps down if it slips
+    run.bat --window YouTube                       # bicubic + CAS shader only (zero latency, no AI)
+    run.bat --list                                 # show capturable browser windows
 
-Hotkeys: H/F1 HUD, U AI/shader, C CAS on/off, [ ] sharpness, T always-on-top, F fullscreen, R re-crop,
-Q/Esc quit. Drag to move, drag the bottom-right corner (or scroll) to resize.
+First AI run builds TensorRT engines for a few sizes (about a minute each, cached in `models/trt_cache/`).
+Pre-build them: `python scripts/setup_models.py --model nomos_compact pulse_fast --sizes 1920x1080 1600x900 1280x720 1152x648 960x540 768x432`
 
-Crop: `--crop auto` (default; trims flat bars, then fits 16:9), `--chrome-top PX` to skip tabs/address bar,
-`--crop none`, or `--crop L,T,R,B` margins. Easiest of all: use YouTube fullscreen so there is no browser chrome.
+Best input: fullscreen YouTube, or a window whose video area is exactly 1920x1080 (`--crop L,T,R,B` trims margins).
+A 4K fullscreen browser is Chrome's own 2x enlargement of the video; it is reduced with an exact 2:1 box filter first.
+
+## 60 FPS behaviour
+- Inference runs on a worker thread; the window presents on vsync at the display rate and shows the newest finished
+  frame. If inference runs late a frame repeats; output never drops to 30 FPS.
+- `--ai-size auto` (default) picks the largest input size whose measured engine time + 4.5 ms overhead fits
+  `--target-fps` (60 -> 16.2 ms). If the live frame time stays above 16.2 ms for about 45 frames it steps down one size
+  (the HUD says so). `--no-adapt` disables that, `--ai-size WxH` forces a size.
+- Models (`--ai-model`): `nomos_compact` (default, sharp, photo + JPEG-artifact trained), `nomos_span` (sharper, heavier),
+  `pulse_fast` (light clean-up, holds 60 FPS at large sizes), `pulse`, `span` (anime-tuned).
+
+## Measured on the RTX 5070 (x2 engine only, FP16)
+| input | nomos_compact | nomos_span | pulse_fast |
+|---|---|---|---|
+| 1920x1080 -> 4K | 50.6 ms | 54.2 ms | 13.2 ms |
+| 1280x720 -> 1440p | 14.8 ms | 22.0 ms | - |
+| 1152x648 | 11.9 ms | 17.6 ms | - |
+| 960x540 -> 1080p | 8.3 ms | 12.3 ms | - |
+
+FP8 / INT8 (`scripts/quantize.py`, NVIDIA ModelOpt) were tried and do not change this: compact FP8 47.9 ms, compact INT8
+34.7 ms (output check returned NaN), span INT8 66.6 ms (slower). No sharp model holds 60 FPS at 1080p -> 4K on this GPU.
+In a live run with a busy GPU the loop costs 4-6 ms more than the engine, so expect about 540p -> 1080p for the
+nomos models and larger inputs for `pulse_fast`.
+
+## Hotkeys
+| key | action |
+|---|---|
+| H / F1 | HUD (input/output size, capture and output FPS, ms per frame, VRAM) |
+| U | AI <-> shader |
+| C | CAS on/off |
+| [ ] | CAS strength |
+| - = | extra detail (local contrast) pass |
+| F / F11 / double-click | borderless fullscreen on the current monitor |
+| Esc | leave fullscreen (quits when windowed) |
+| T | always on top |
+| R | re-detect the crop |
+| Q | quit |
+
+Drag to move; drag the bottom-right corner or scroll to resize.
 
 ## Layout
-- `capture/` WGC capture, window picker, crop helpers
-- `render/` ModernGL + GLFW window, Catmull-Rom bicubic + CAS shaders, HUD
-- `upscale/` SPAN x2 (Phips/2xHFA2kSPAN, CC BY 4.0) on native TensorRT 11 FP16
-- `scripts/setup_models.py` download, export FP16 ONNX, build and benchmark engines
-- `models/` weights and engines (git-ignored)
+`capture/` WGC capture, window picker, crop - `render/` ModernGL + GLFW, bicubic/CAS shaders, CUDA-GL interop, HUD -
+`upscale/` TensorRT engines, model registry, size ladder, worker thread - `interpolate/` RIFE v4.9 (experimental,
+`--interp`, off by default; it does not fit a 16.6 ms frame together with AI upscaling) - `scripts/` setup, quantize, tests.
+ONNX Runtime GPU is not used (its wheel wants CUDA 13; torch here is cu128), TensorRT is called directly.
 
-## Models (x2, FP16 TensorRT, 1920x1080 -> 3840x2160, engine only, RTX 5070)
-| model | ms | FPS | notes |
-|---|---|---|---|
-| `pulse_fast` (MIT) | 13.2 | 76 | light clean-up; the only 4K model that holds 60 FPS |
-| `pulse` (MIT) | 30.4 | 33 | |
-| `nomos_compact` (CC BY 4.0) | 50.6 | 20 | photo + JPEG-artifact trained, sharper |
-| `nomos_span` (CC BY 4.0) | 54.2 | 18 | photo + JPEG-artifact trained, sharper |
-| `span` (HFA2k, CC BY 4.0) | 49.5 | 20 | anime-tuned |
-| RIFE v4.9 FP16, 1920x1088 | 14.8 | 68 | midpoint frame (checked: 36.3 dB vs 10.5 dB for a plain blend on a shifted test image) |
-
-`--ai-model auto` (default) picks the heaviest model whose measured time fits `--target-fps`
-(timings are recorded in `models/bench.json` by `scripts/setup_models.py`).
-`--ai-size auto` keeps the native crop size (capped at 1920x1080; an exact 2:1 box filter for 4K browser frames).
-
-## Controls
-H/F1 HUD, U AI/shader, I RIFE doubling, C CAS, [ ] CAS strength, - = extra detail pass, T always-on-top,
-F/F11/double-click fullscreen (current monitor), Esc leaves fullscreen (quits when windowed), Q quit, R re-crop.
-
-## Limits to know
-- Frame doubling needs a display faster than the capture rate. A 60 Hz display shows at most 60 FPS no matter what
-  (with vsync each synthesized frame costs a vblank and capture drops to 30). Set 120/144 Hz in Windows display settings.
-- Capturing a 4K fullscreen browser captures Chrome's own 2x enlargement of the 1080p stream, not the native video.
-  Best input: a window whose video area is exactly 1920x1080 (`--crop L,T,R,B`), or fullscreen with the 2:1 box filter.
-- Sharper models at 4K and RIFE together cost far more than a 16.6 ms frame (see the end-to-end numbers in the commit notes).
+Weights: Phips PULSE (MIT), Phips Nomos-Uni / HFA2k SPAN (CC BY 4.0), RIFE49 ONNX from yuvraj108c/rife-onnx
+(listed non-commercial).

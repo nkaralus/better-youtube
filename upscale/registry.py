@@ -90,6 +90,8 @@ def ensure_engine(model: str, w: int, h: int) -> Path:
 
     ep = engine_path(model, w, h)
     if not ep.exists():
+        if model not in ONNX_FILES and model not in SAFETENSORS:
+            raise FileNotFoundError(f"{ep.name} missing - build it with scripts/quantize.py")
         onnx_path = ensure_onnx(model, w, h)
         CACHE.mkdir(parents=True, exist_ok=True)
         t = time.time()
@@ -108,3 +110,35 @@ def pick_auto(w: int, h: int, budget_ms: float) -> str:
         if ms is not None and ms <= budget_ms:
             return m
     return AUTO_RANK[0]
+
+
+# -- input-size ladder: largest 16:9 (or aspect-matched) input that holds the frame budget ----------------
+RUNGS_16_9 = ((1920, 1080), (1600, 900), (1280, 720), (1152, 648), (960, 540), (768, 432), (640, 360))
+OVERHEAD_MS = 4.5     # prep + BGRA convert + clone + sync + GL contention around the engine (measured 3-6 ms live)
+
+
+def ladder(native: tuple[int, int]) -> list[tuple[int, int]]:
+    """Candidate input sizes, largest first, never above `native`."""
+    nw, nh = native
+    if abs(nw / nh - 16 / 9) < 0.02:
+        rungs = [r for r in RUNGS_16_9 if r[0] <= nw and r[1] <= nh]
+        return rungs or [(nw // 16 * 16, nw // 16 * 9)]
+    out = []
+    for k in (1.0, 0.83, 0.67, 0.6, 0.5, 0.4, 0.33):
+        out.append((int(nw * k) // 8 * 8, int(nh * k) // 8 * 8))
+    return out
+
+
+def pick_rung(model: str, rungs: list[tuple[int, int]], frame_ms: float) -> tuple[int, int]:
+    """First (largest) rung whose measured engine time + overhead fits frame_ms. Builds engines on demand."""
+    budget = frame_ms - OVERHEAD_MS
+    known = [(w * h, m) for r in rungs if (m := bench_ms(model, *r)) is not None for w, h in [r]]
+    ns_per_px = (known[0][1] / known[0][0]) if known else None
+    for w, h in rungs:
+        have = bench_ms(model, w, h)
+        if have is None and ns_per_px is not None and ns_per_px * w * h > budget * 2.0:
+            continue                      # clearly too slow, don't spend a minute building it
+        ensure_engine(model, w, h)
+        if bench_ms(model, w, h) <= budget:
+            return (w, h)
+    return rungs[-1]

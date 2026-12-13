@@ -8,3 +8,5 @@ models/trt_cache/
 venv/
 .venv/
 
+models/calib*.npy
+models/bench.json

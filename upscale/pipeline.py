@@ -43,6 +43,7 @@ class FramePipeline:
         torch.cuda.current_stream().synchronize()
         if self.ai:
             sr_ms += (time.perf_counter() - t) * 1000
+        torch.cuda.current_stream().synchronize()
         self._prev = x1
         a = 0.9
         for k, v in (("prep", (t1 - t0) * 1000), ("rife", rife_ms), ("sr", sr_ms)):

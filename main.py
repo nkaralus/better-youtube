@@ -39,9 +39,10 @@ def main() -> None:
     ap.add_argument("--sharpness", type=float, default=0.6, help="CAS strength 0..1")
     ap.add_argument("--detail", type=float, default=0.0, help="extra local-contrast pass 0..2")
     ap.add_argument("--backend", choices=("shader", "ai"), default="shader", help="shader = bicubic+CAS; ai = x2 on TensorRT")
-    ap.add_argument("--ai-model", default="auto", help="auto | pulse_fast | pulse | nomos_compact | nomos_span | span")
-    ap.add_argument("--ai-size", default="auto", help="auto (native crop, max 1920x1080) or WxH")
-    ap.add_argument("--target-fps", type=float, default=60.0, help="frame budget used by --ai-model auto")
+    ap.add_argument("--ai-model", default="nomos_compact", help="nomos_compact | nomos_span | pulse_fast | pulse | span")
+    ap.add_argument("--ai-size", default="auto", help="auto = largest input size that holds --target-fps, or WxH")
+    ap.add_argument("--target-fps", type=float, default=60.0, help="frame budget for auto sizing (and step-down)")
+    ap.add_argument("--no-adapt", action="store_true", help="never step the AI input size down at runtime")
     ap.add_argument("--interp", action="store_true", help="start with RIFE frame doubling on (I toggles)")
     ap.add_argument("--no-sr-mid", action="store_true", help="scale RIFE midpoints with the shader instead of the AI model (cheaper)")
     ap.add_argument("--bench", type=float, default=0, help="run N seconds, print average FPS / ms, exit")
@@ -73,8 +74,9 @@ def main() -> None:
     first = holder["first"]
     user_crop = resolve_crop(mode, margins, first, args.chrome_top, not args.no_16x9)
     cw, ch = user_crop[2] - user_crop[0], user_crop[3] - user_crop[1]
-    base = base_size(cw, ch, args.ai_size)
-    print(f"Input {first.shape[1]}x{first.shape[0]} -> crop {user_crop} ({cw}x{ch}) -> inference base {base[0]}x{base[1]}")
+    native = base_size(cw, ch, "auto")
+    frame_ms = 1000.0 / args.target_fps * 0.97          # 16.2 ms at 60 FPS
+    print(f"Input {first.shape[1]}x{first.shape[0]} -> crop {user_crop} ({cw}x{ch}), native base {native[0]}x{native[1]}")
 
     win = OutputWindow((max(320, int(cw * args.scale)), max(180, int(ch * args.scale))), "better-youtube",
                        args.topmost, not args.no_vsync, cw / ch)
@@ -83,41 +85,84 @@ def main() -> None:
     r.sharpness, r.detail = args.sharpness, args.detail
     r.crop = user_crop
 
+    from upscale import registry
     from upscale.pipeline import FramePipeline
-    pipe = FramePipeline(base)
+    from upscale.worker import InferenceWorker
+    pipe = FramePipeline(native)
     pipe.sr_mid = not args.no_sr_mid
-    backend = "shader"
-    model_name = ""
+    state = {"backend": "shader", "model": args.ai_model, "worker": None, "note": ""}
+
+    def start_worker() -> None:
+        w = InferenceWorker(cap, pipe, lambda: user_crop,
+                            on_slow=None if (args.no_adapt or pipe.interp) else (lambda: win.requests.add("stepdown")),
+                            slow_ms=frame_ms)
+        w.start()
+        state["worker"] = w
+
+    def stop_worker() -> None:
+        w = state["worker"]
+        if w:
+            w.stop()
+            w.join(timeout=5)
+            state["worker"] = None
 
     def set_backend(name: str) -> None:
-        nonlocal backend, model_name
         if name == "ai":
             if pipe.ai is None:
                 try:
-                    from upscale import registry
                     from upscale.ai import AIUpscaler
-                    model = args.ai_model
-                    if model == "auto":
-                        budget = 1000 / args.target_fps * 0.85 / (2 if (pipe.interp and pipe.sr_mid) else 1)
-                        model = registry.pick_auto(*base, budget)
-                    pipe.ai = AIUpscaler(base, model)
-                    model_name = model
+                    model = state["model"]
+                    if args.ai_size != "auto":
+                        size = tuple(int(v) for v in args.ai_size.lower().split("x"))
+                    else:
+                        print(f"Choosing the largest {model} input that holds {args.target_fps:.0f} FPS (first run builds engines) ...")
+                        rungs = registry.ladder(native)
+                        size = registry.pick_rung(model, rungs, frame_ms)
+                        for lower in [x for x in rungs if x[0] * x[1] < size[0] * size[1]][:2]:
+                            registry.ensure_engine(model, *lower)         # pre-build step-down targets
+                    pipe.base = size
+                    pipe.ai = AIUpscaler(size, model)
+                    ms = registry.bench_ms(model, *size)
+                    print(f"AI: {model} {size[0]}x{size[1]} -> {size[0]*2}x{size[1]*2}  (engine {ms:.1f} ms)")
                 except Exception as e:
                     print(f"AI backend unavailable: {e}")
                     return
-            backend = "ai"
+            state["backend"] = "ai"
+            if state["worker"] is None:
+                start_worker()
         else:
-            backend = "shader"
+            state["backend"] = "shader"
+            if not pipe.interp:
+                stop_worker()
+
+    def step_down() -> None:
+        if pipe.ai is None or pipe.interp:
+            return
+        from upscale.ai import AIUpscaler
+        cur = pipe.base[0] * pipe.base[1]
+        lower = [x for x in registry.ladder(native) if x[0] * x[1] < cur and registry.engine_path(state["model"], *x).exists()]
+        if not lower:
+            state["note"] = "slowest size reached"
+            return
+        stop_worker()
+        pipe.base = lower[0]
+        pipe.ai = AIUpscaler(lower[0], state["model"])
+        pipe._prev = None
+        state["note"] = f"stepped down to {lower[0][0]}x{lower[0][1]}"
+        print(state["note"])
+        start_worker()
 
     def set_interp(on: bool) -> None:
         if on and pipe.rife is None:
             try:
                 from interpolate.rife import RifeInterpolator
-                pipe.rife = RifeInterpolator(base)
+                pipe.rife = RifeInterpolator(pipe.base)
             except Exception as e:
                 print(f"RIFE unavailable: {e}")
                 return
         pipe.interp = on
+        if on and state["worker"] is None:
+            start_worker()
 
     if args.backend == "ai":
         set_backend("ai")
@@ -125,10 +170,12 @@ def main() -> None:
         set_interp(True)
 
     seq = -1
-    cap_frames = out_frames = 0
+    last_worker_frames = 0
+    stat_prev = 0
+    out_frames = 0
     stat_t = time.perf_counter()
-    cap_fps = out_fps = proc_ms = 0.0
-    bench_start, bench_cap, bench_out, bench_ms, warmed = time.perf_counter(), 0, 0, 0.0, False
+    cap_fps = out_fps = 0.0
+    bench_start, bench_cap, bench_out, warmed = time.perf_counter(), 0, 0, False
     try:
         while not win.should_close and not cap.closed:
             win.poll()
@@ -141,9 +188,11 @@ def main() -> None:
                 elif req in ("detail-", "detail+"):
                     r.detail = min(2.0, max(0.0, r.detail + (0.1 if req == "detail+" else -0.1)))
                 elif req == "backend":
-                    set_backend("shader" if backend == "ai" else "ai")
+                    set_backend("shader" if state["backend"] == "ai" else "ai")
                 elif req == "interp":
                     set_interp(not pipe.interp)
+                elif req == "stepdown":
+                    step_down()
                 elif req == "recrop":
                     snap: dict = {}
                     cap.consume(-1, lambda b: snap.setdefault("f", b.copy()))
@@ -151,71 +200,73 @@ def main() -> None:
                         user_crop = resolve_crop(mode, margins, snap["f"], args.chrome_top, not args.no_16x9)
                         win.set_aspect((user_crop[2] - user_crop[0]) / (user_crop[3] - user_crop[1]))
 
-            t_a = time.perf_counter()
-            gpu_path = backend == "ai" or pipe.interp
-            if gpu_path:
-                new_seq = cap.consume(seq, pipe.stage)
-            else:
-                new_seq = cap.consume(seq, r.upload_frame)
-                r.crop = user_crop
-            got_new = new_seq != seq
-            seq = new_seq
-
             fb = win.fb_size
-            if got_new and gpu_path:
-                frames = pipe.run(user_crop)
-                proc_ms = proc_ms * 0.9 + (time.perf_counter() - t_a) * 1000 * 0.1
-                for i, f in enumerate(frames):
-                    r.upload_gpu(f, i)
-                    r.crop = (0, 0, f.shape[1], f.shape[0])
+            worker = state["worker"]
+            if worker is not None:                       # GPU path: inference runs on its own thread
+                frames = worker.pop()
+                if frames:
+                    for i, f in enumerate(frames):
+                        r.upload_gpu(f, i)
+                        r.crop = (0, 0, f.shape[1], f.shape[0])
+                        r.draw(fb, win.show_hud)
+                        win.swap()
+                        out_frames += 1
+                else:                                    # nothing new: re-present so vsync pacing never stalls
                     r.draw(fb, win.show_hud)
                     win.swap()
                     out_frames += 1
-                cap_frames += 1
-            else:
-                if got_new:
-                    cap_frames += 1
-                    proc_ms = proc_ms * 0.9 + (time.perf_counter() - t_a) * 1000 * 0.1
+                    if args.no_vsync:
+                        time.sleep(0.001)
+            else:                                        # shader path: upload the captured frame, crop in the shader
+                new_seq = cap.consume(seq, r.upload_frame)
+                if new_seq != seq:
+                    last_worker_frames += 1
+                seq = new_seq
+                r.crop = user_crop
                 r.draw(fb, win.show_hud)
                 win.swap()
-                out_frames += 1 if got_new else 0
-                if not got_new and args.no_vsync:
+                out_frames += 1
+                if args.no_vsync:
                     time.sleep(0.001)
 
             now = time.perf_counter()
             if now - stat_t >= 0.25:
                 dt = now - stat_t
-                cap_fps, out_fps = cap_frames / dt, out_frames / dt
+                total = worker.frames if worker is not None else last_worker_frames
+                cap_fps, out_fps = max(0, total - stat_prev) / dt, out_frames / dt
+                stat_prev = total
                 if args.bench and warmed:
-                    bench_cap += cap_frames
                     bench_out += out_frames
-                cap_frames = out_frames = 0
+                out_frames = 0
                 stat_t = now
                 c = user_crop
-                label = (f"AI {model_name} {base[0]}x{base[1]}" if backend == "ai" else "bicubic")
+                label = "bicubic" if state["backend"] != "ai" else f"AI {state['model']} {pipe.base[0]}x{pipe.base[1]}"
                 if pipe.interp:
                     label += " + RIFE"
                 src = r.source_size or (0, 0)
+                ms = worker.ms if worker is not None else 0.0
+                warn = "  SLOW" if ms > frame_ms else ""
                 r.set_hud([
-                    f"in  {c[2]-c[0]}x{c[3]-c[1]} -> base {base[0]}x{base[1]}",
-                    f"out {src[0]}x{src[1]} -> win {fb[0]}x{fb[1]}  {label}",
+                    f"in  {c[2]-c[0]}x{c[3]-c[1]}   {label}",
+                    f"out {src[0]}x{src[1]} -> win {fb[0]}x{fb[1]}   {state['note']}",
                     f"Capture {cap_fps:5.1f} FPS   Output {out_fps:5.1f} FPS   ({win.refresh_hz} Hz display)",
-                    f"{proc_ms:5.1f} ms/capture  [rife {pipe.ms['rife']:.1f}  sr {pipe.ms['sr']:.1f}  prep {pipe.ms['prep']:.1f}]",
+                    f"{ms:5.1f} ms/frame (budget {frame_ms:.1f}){warn}  [rife {pipe.ms['rife']:.1f} sr {pipe.ms['sr']:.1f}]",
                     f"CAS {r.sharpness:.1f}{'' if r.cas_on else ' (off)'}  detail {r.detail:.1f}   {vram_text()}",
-                    "H hud  U ai  I interp  C cas  [ ] cas  - = detail  F full  Q quit",
+                    "H hud  U ai  C cas  [ ] cas  - = detail  F full  R recrop  Q quit",
                 ])
                 if args.bench:
-                    if not warmed and now - bench_start >= 1.5:
-                        warmed, bench_start, bench_ms = True, now, 0.0
-                    elif warmed:
-                        bench_ms += proc_ms
-                        if now - bench_start >= args.bench:
-                            el = now - bench_start
-                            print(f"BENCH capture {bench_cap / el:.1f} FPS, output {bench_out / el:.1f} FPS, "
-                                  f"{proc_ms:.1f} ms per captured frame [rife {pipe.ms['rife']:.1f} sr {pipe.ms['sr']:.1f} "
-                                  f"prep {pipe.ms['prep']:.1f}] model={model_name or '-'} interp={pipe.interp} base={base[0]}x{base[1]}")
-                            break
+                    if not warmed and now - bench_start >= 2.0:
+                        warmed, bench_start, bench_out = True, now, 0
+                        bench_cap0 = total
+                    elif warmed and now - bench_start >= args.bench:
+                        el = now - bench_start
+                        print(f"BENCH capture {(total - bench_cap0) / el:.1f} FPS, output {bench_out / el:.1f} FPS, "
+                              f"{ms:.1f} ms/frame [rife {pipe.ms['rife']:.1f} sr {pipe.ms['sr']:.1f} prep {pipe.ms['prep']:.1f}] "
+                              f"model={state['model'] if pipe.ai else '-'} base={pipe.base[0]}x{pipe.base[1]} "
+                              f"interp={pipe.interp} {state['note']}")
+                        break
     finally:
+        stop_worker()
         cap.stop()
         win.close()
 

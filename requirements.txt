@@ -14,3 +14,6 @@ tensorrt-cu12-libs
 spandrel
 safetensors
 cuda-python>=12,<13
+
+# optional, only for scripts/quantize.py (FP8/INT8 experiments):
+# nvidia-modelopt[onnx]
