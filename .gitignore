@@ -1,0 +1,10 @@
+﻿__pycache__/
+*.pyc
+*.engine
+*.onnx
+models/weights/*
+!models/weights/.gitkeep
+models/trt_cache/
+venv/
+.venv/
+

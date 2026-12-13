@@ -1,0 +1,14 @@
+# torch (2.6+, cu128 build for RTX 50xx / sm_120) is expected from the system Python via --system-site-packages.
+# Fresh machine: pip install torch --index-url https://download.pytorch.org/whl/cu128
+numpy
+windows-capture
+moderngl
+glfw
+nvidia-ml-py
+opencv-python
+pywin32
+requests
+onnx
+onnxruntime-gpu
+tensorrt-cu12
+tensorrt-cu12-libs
